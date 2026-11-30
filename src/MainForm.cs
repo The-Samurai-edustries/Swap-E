@@ -23,7 +23,12 @@ public class MainForm : Form
     readonly List<Control> busyLock = new();
     SoundPlayer player;
 
-    static readonly Color Bad = Color.FromArgb(200, 40, 30), Good = Color.FromArgb(20, 120, 50), Mute = Color.FromArgb(110, 110, 140);
+    // Ship-E pieces: "Report a problem" link + the ask-once update notice
+    const string Repo = "The-Samurai-edustries/Swap-E";
+    readonly Panel notice = new() { Dock = DockStyle.Top, Height = 38, BackColor = Color.FromArgb(255, 244, 214), Visible = false, Padding = new Padding(8, 4, 8, 2) };
+    readonly LinkLabel reportLink = new() { Text = "Report a problem", AutoSize = true, Margin = new Padding(3, 3, 6, 0) };
+
+    static readonly Color Bad =Color.FromArgb(200, 40, 30), Good = Color.FromArgb(20, 120, 50), Mute = Color.FromArgb(110, 110, 140);
 
     public MainForm()
     {
@@ -128,8 +133,19 @@ public class MainForm : Form
             bottom.Height = 115;
         }
 
+        // notice bar sits right under the button bar; version + report link along the bottom edge
+        Controls.Add(notice);
+        Controls.SetChildIndex(notice, Controls.GetChildIndex(top));
+        var foot = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 22, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 0, 4, 0) };
+        reportLink.LinkClicked += (_, _) => ReportProblem();
+        foot.Controls.Add(reportLink);
+        foot.Controls.Add(new Label { Text = "Swap-E " + EDustries.Ship.AppVersion() + "   ·", AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(3, 3, 3, 0) });
+        Controls.Add(foot);
+        bottom.Height -= 22;
+
         Shown += (_, _) =>
         {
+            UpdateCheckOnStart();
             settings.AutoDetect(); settings.Save();
             Log("Game: " + (Settings.IsGame(settings.GamePath) ? settings.GamePath : "NOT FOUND (Settings...)"));
             if (!File.Exists(settings.IdxImgPath)) Log("OpenKH extractor not set yet: Settings... > pick OpenKh.Command.IdxImg.exe in your OpenKH Apps folder.");
@@ -340,6 +356,51 @@ public class MainForm : Form
         System.Diagnostics.Process.Start("explorer.exe", $"\"{d}\"");
     }
 
+    // ---------- Ship-E: report + update notice ----------
+    void ReportProblem()
+    {
+        reportLink.Enabled = false;
+        Log("Getting Install-E-r's results for the report...");
+        var details = string.Join("\n", logBox.Lines.Where(l => l.Trim().Length > 0).TakeLast(25));
+        Task.Run(() => EDustries.Ship.InstallErScan(App.Root)).ContinueWith(t => BeginInvoke(() =>
+        {
+            EDustries.Ship.Open(EDustries.Ship.ReportUrl(Repo, "Swap-E", EDustries.Ship.AppVersion(), t.Result, details));
+            Log("Opened a \"Report a problem\" page on GitHub in your browser. Nothing is sent until you read it and press Submit there.");
+            reportLink.Enabled = true;
+        }));
+    }
+
+    void ShowNotice(string text, string yes, Action onYes, string no, Action onNo)
+    {
+        notice.Controls.Clear();
+        var row = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        row.Controls.Add(new Label { Text = text, AutoSize = true, Margin = new Padding(3, 7, 10, 0) });
+        var y = new Button { Text = yes, AutoSize = true, Height = 27 };
+        y.Click += (_, _) => { notice.Visible = false; onYes(); };
+        var n = new Button { Text = no, AutoSize = true, Height = 27 };
+        n.Click += (_, _) => { notice.Visible = false; onNo?.Invoke(); };
+        row.Controls.Add(y); row.Controls.Add(n);
+        notice.Controls.Add(row);
+        notice.Visible = true;
+    }
+
+    void UpdateCheckOnStart()
+    {
+        if (settings.CheckUpdates == null)
+            ShowNotice("Check GitHub for new Swap-E versions when it starts? It only asks for the newest version number, nothing about you.",
+                "Yes, check", () => { settings.CheckUpdates = true; settings.Save(); Log("Update check on (Settings... to change)."); CheckForUpdate(); },
+                "No thanks", () => { settings.CheckUpdates = false; settings.Save(); Log("Update check off (Settings... to change)."); });
+        else if (settings.CheckUpdates == true) CheckForUpdate();
+    }
+
+    async void CheckForUpdate()
+    {
+        var r = await EDustries.Ship.CheckLatestAsync(Repo, EDustries.Ship.AppVersion());
+        if (r == null || IsDisposed) return;
+        ShowNotice($"Swap-E {r.Version} is out (you have {EDustries.Ship.AppVersion()}).",
+            "Open download page", () => EDustries.Ship.Open(r.Url), "Not now", null);
+    }
+
     void ShowSettings()
     {
         using var f = new SettingsForm(settings);
@@ -352,7 +413,7 @@ public class SettingsForm : Form
     public SettingsForm(Settings s)
     {
         Text = "Swap-E settings"; Font = new Font("Segoe UI", 9.5f);
-        ClientSize = new Size(720, 230); FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false;
+        ClientSize = new Size(720, 262); FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
         var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, Padding = new Padding(8) };
         t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
@@ -373,8 +434,10 @@ public class SettingsForm : Form
         var idx = Row("OpenKh.Command.IdxImg.exe", s.IdxImgPath, () => PickExe("OpenKh.Command.IdxImg.exe"));
         var ff = Row("ffmpeg.exe", s.FfmpegPath, () => PickExe("ffmpeg.exe"));
         var au = Row("Mod author name", s.Author, null);
+        var upd = new CheckBox { Text = "Check GitHub for new Swap-E versions at start (only asks for the newest version number)", AutoSize = true, Checked = s.CheckUpdates == true, Margin = new Padding(3, 8, 3, 0) };
+        t.Controls.Add(new Label()); t.Controls.Add(upd); t.Controls.Add(new Label());
         var ok = new Button { Text = "Save", DialogResult = DialogResult.OK, Width = 90 };
-        ok.Click += (_, _) => { s.GamePath = game.Text.Trim(); s.IdxImgPath = idx.Text.Trim(); s.FfmpegPath = ff.Text.Trim(); s.Author = au.Text.Trim(); };
+        ok.Click += (_, _) => { s.GamePath = game.Text.Trim(); s.IdxImgPath = idx.Text.Trim(); s.FfmpegPath = ff.Text.Trim(); s.Author = au.Text.Trim(); s.CheckUpdates = upd.Checked; };
         t.Controls.Add(new Label()); t.Controls.Add(new Label()); t.Controls.Add(ok);
         AcceptButton = ok;
         Controls.Add(t);

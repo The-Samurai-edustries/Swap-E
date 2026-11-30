@@ -13,6 +13,8 @@ public class Settings
     public string IdxImgPath { get; set; } = "";
     public string FfmpegPath { get; set; } = "";
     public string Author { get; set; } = "Swap-E";
+    /// null = not asked yet (Swap-E asks once), true/false = the answer. Only ever asks GitHub for the newest version.
+    public bool? CheckUpdates { get; set; }
 
     static string FilePath => Path.Combine(App.Root, "settings.json");
     public static Settings Load()
