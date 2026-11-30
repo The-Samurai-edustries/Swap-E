@@ -1,0 +1,557 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace SwapE;
+
+// ---------- settings ----------
+public class Settings
+{
+    public string GamePath { get; set; } = "";
+    public string IdxImgPath { get; set; } = "";
+    public string FfmpegPath { get; set; } = "";
+    public string Author { get; set; } = "Swap-E";
+
+    static string FilePath => Path.Combine(App.Root, "settings.json");
+    public static Settings Load()
+    {
+        try { if (File.Exists(FilePath)) return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new(); }
+        catch { }
+        return new Settings();
+    }
+    public void Save() => File.WriteAllText(FilePath, JsonSerializer.Serialize(this, App.Json));
+
+    /// Fill in anything empty by looking in the usual places.
+    public void AutoDetect()
+    {
+        if (!IsGame(GamePath))
+        {
+            foreach (var lib in SteamLibraries())
+            {
+                var p = Path.Combine(lib, "steamapps", "common", "KINGDOM HEARTS -HD 1.5+2.5 ReMIX-");
+                if (IsGame(p)) { GamePath = p; break; }
+            }
+        }
+        if (!File.Exists(FfmpegPath))
+        {
+            var cands = new[] {
+                Path.Combine(App.Root, "tools", "ffmpeg.exe"),
+                Path.Combine(App.Root, "..", "_RE Tools", "ffmpeg-9.0.2-essentials_build", "bin", "ffmpeg.exe"),
+            };
+            FfmpegPath = cands.Select(Path.GetFullPath).FirstOrDefault(File.Exists) ?? FindOnPath("ffmpeg.exe") ?? "";
+        }
+    }
+
+    public static bool IsGame(string p) => !string.IsNullOrEmpty(p) && Directory.Exists(Path.Combine(p, "Image"));
+
+    static IEnumerable<string> SteamLibraries()
+    {
+        var vdf = @"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf";
+        var list = new List<string>();
+        if (File.Exists(vdf))
+            foreach (var line in File.ReadAllLines(vdf))
+            {
+                var t = line.Trim();
+                if (t.StartsWith("\"path\""))
+                    list.Add(t.Substring(6).Trim().Trim('"').Replace(@"\\", @"\"));
+            }
+        foreach (var d in DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed))
+            list.Add(Path.Combine(d.RootDirectory.FullName, "SteamLibrary"));
+        return list.Distinct(StringComparer.OrdinalIgnoreCase);
+    }
+
+    static string FindOnPath(string exe) =>
+        (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';')
+            .Select(d => { try { return Path.Combine(d.Trim(), exe); } catch { return ""; } })
+            .FirstOrDefault(File.Exists);
+}
+
+// ---------- shared helpers ----------
+public static class App
+{
+    public static string Root = AppContext.BaseDirectory.TrimEnd('\\') is var b && Path.GetFileName(b).Equals("app", StringComparison.OrdinalIgnoreCase)
+        ? Path.GetDirectoryName(b) : b;
+    public static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+    public const int Rate = 48000;
+
+    public static string Tool(params string[] parts)
+    {
+        var p = Path.Combine(new[] { Root, "tools" }.Concat(parts).ToArray());
+        if (!File.Exists(p)) throw new FileNotFoundException("Missing tool: " + p);
+        return p;
+    }
+
+    public static int Run(string exe, string args, string cwd, Action<string> log, Dictionary<string, string> env = null)
+    {
+        var psi = new ProcessStartInfo(exe, args)
+        {
+            WorkingDirectory = cwd, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        if (env != null) foreach (var kv in env) psi.Environment[kv.Key] = kv.Value;
+        using var p = Process.Start(psi);
+        var err = new StringBuilder();
+        p.OutputDataReceived += (_, e) => { };
+        p.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (err) err.AppendLine(e.Data); };
+        p.BeginOutputReadLine(); p.BeginErrorReadLine();
+        p.WaitForExit();
+        if (p.ExitCode != 0) log?.Invoke($"  {Path.GetFileName(exe)} exit {p.ExitCode}: {Tail(err.ToString())}");
+        return p.ExitCode;
+    }
+    static string Tail(string s) { s = s.Trim(); return s.Length > 400 ? "..." + s[^400..] : s; }
+
+    public static string Hash(byte[] data) => Convert.ToHexString(SHA1.HashData(data))[..12].ToLowerInvariant();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CreateHardLink(string newFile, string existingFile, IntPtr reserved);
+}
+
+// ---------- WAV (16-bit PCM mono) ----------
+public static class Wav
+{
+    public static short[] Read(string path)
+    {
+        var b = File.ReadAllBytes(path);
+        int pos = 12, ch = 1, bits = 16;
+        while (pos + 8 <= b.Length)
+        {
+            var id = Encoding.ASCII.GetString(b, pos, 4);
+            int len = BitConverter.ToInt32(b, pos + 4);
+            if (id == "fmt ") { ch = BitConverter.ToInt16(b, pos + 10); bits = BitConverter.ToInt16(b, pos + 22); }
+            if (id == "data")
+            {
+                if (bits != 16) throw new InvalidDataException($"{path}: {bits}-bit WAV, expected 16");
+                len = Math.Min(len, b.Length - pos - 8);
+                int frames = len / 2 / ch;
+                var s = new short[frames];
+                for (int i = 0; i < frames; i++)
+                {
+                    int acc = 0;
+                    for (int c = 0; c < ch; c++) acc += BitConverter.ToInt16(b, pos + 8 + (i * ch + c) * 2);
+                    s[i] = (short)(acc / ch);
+                }
+                return s;
+            }
+            pos += 8 + len + (len & 1);
+        }
+        throw new InvalidDataException(path + ": no data chunk");
+    }
+
+    public static byte[] PcmBytes(short[] s) { var b = new byte[s.Length * 2]; Buffer.BlockCopy(s, 0, b, 0, b.Length); return b; }
+
+    public static void Write(string path, short[] s)
+    {
+        using var w = new BinaryWriter(File.Create(path));
+        int data = s.Length * 2;
+        w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + data); w.Write(Encoding.ASCII.GetBytes("WAVE"));
+        w.Write(Encoding.ASCII.GetBytes("fmt ")); w.Write(16); w.Write((short)1); w.Write((short)1);
+        w.Write(App.Rate); w.Write(App.Rate * 2); w.Write((short)2); w.Write((short)16);
+        w.Write(Encoding.ASCII.GetBytes("data")); w.Write(data);
+        w.Write(PcmBytes(s));
+    }
+}
+
+// ---------- the map of a character's voice ----------
+public class Use { public string World { get; set; } public int Slot { get; set; } public bool Variant { get; set; } }
+
+public class Line
+{
+    public string Key { get; set; }          // hash of the audio, stable across PCs
+    public int Samples { get; set; }         // max length a replacement may have
+    public string RefWorld { get; set; }
+    public int RefSlot { get; set; }
+    public List<Use> Uses { get; set; } = new();
+    public double Seconds => Samples / (double)App.Rate;
+}
+
+public class VoiceMap
+{
+    public string Character { get; set; }
+    public Dictionary<string, int> SlotCount { get; set; } = new();  // world (e.g. "tt0") -> clips
+    public List<Line> Lines { get; set; } = new();
+
+    public static string CacheDir(string character) => Path.Combine(App.Root, "cache", character);
+    public static string BankPath(string character, string world) =>
+        Path.Combine(CacheDir(character), "banks", "original", "voice", "us", "battle", $"{world}_{character}.win32.scd");
+    public static string ClipPath(string character, string world, int slot) =>
+        Path.Combine(CacheDir(character), "wav", world, slot + ".wav");
+
+    public static VoiceMap Load(string character)
+    {
+        var f = Path.Combine(CacheDir(character), "map.json");
+        return File.Exists(f) ? JsonSerializer.Deserialize<VoiceMap>(File.ReadAllText(f)) : null;
+    }
+    public void Save() => File.WriteAllText(Path.Combine(CacheDir(Character), "map.json"), JsonSerializer.Serialize(this, App.Json));
+
+    public Line LineAt(string world, int slot) => Lines.FirstOrDefault(l => l.Uses.Any(u => u.World == world && u.Slot == slot));
+}
+
+// ---------- step 1: pull the banks out of the game ----------
+public static class Extractor
+{
+    public static readonly string[] Worlds = "al bb ca dc eh hb he lk lm mu nm po tr tt wi".Split(' ');
+
+    public static int Extract(Settings s, string character, Action<string> log)
+    {
+        if (!Settings.IsGame(s.GamePath)) throw new Exception("Kingdom Hearts HD 1.5+2.5 folder not set (Settings).");
+        if (!File.Exists(s.IdxImgPath)) throw new Exception("OpenKh.Command.IdxImg.exe not set (Settings). It comes with OpenKH.");
+
+        var wanted = new Dictionary<string, string>();
+        foreach (var w in Worlds) for (int n = 0; n < 10; n++)
+            {
+                var name = $"voice/us/battle/{w}{n}_{character}.win32.scd";
+                wanted[Convert.ToHexString(MD5.HashData(Encoding.ASCII.GetBytes(name)))] = name;
+            }
+
+        var outDir = Path.Combine(VoiceMap.CacheDir(character), "banks");
+        Directory.CreateDirectory(outDir);
+        int found = 0;
+        foreach (var hed in Directory.GetFiles(Path.Combine(s.GamePath, "Image"), "kh2_*.hed", SearchOption.AllDirectories).OrderBy(f => f))
+        {
+            var data = File.ReadAllBytes(hed);
+            using var keep = new MemoryStream();
+            int hits = 0;
+            for (int i = 0; i + 0x20 <= data.Length; i += 0x20)
+                if (wanted.ContainsKey(Convert.ToHexString(data, i, 16))) { keep.Write(data, i, 0x20); hits++; }
+            if (hits == 0) continue;
+            log($"{Path.GetFileName(hed)}: {hits} {character} bank(s)");
+
+            // Cut-down index + hardlinked pkg on the same drive: the extractor only touches our files.
+            var pkg = Path.ChangeExtension(hed, ".pkg");
+            var tmp = Path.Combine(Path.GetPathRoot(pkg), "Swap-E temp " + Guid.NewGuid().ToString("N")[..6]);
+            Directory.CreateDirectory(tmp);
+            try
+            {
+                var tHed = Path.Combine(tmp, Path.GetFileName(hed));
+                File.WriteAllBytes(tHed, keep.ToArray());
+                if (!App.CreateHardLink(Path.Combine(tmp, Path.GetFileName(pkg)), pkg, IntPtr.Zero))
+                    throw new Exception($"Couldn't hardlink {pkg} (error {Marshal.GetLastWin32Error()}).");
+                App.Run(s.IdxImgPath, $"hed extract \"{tHed}\" -o \"{outDir}\"", Path.GetDirectoryName(s.IdxImgPath), log);
+            }
+            finally { try { Directory.Delete(tmp, true); } catch { } }
+            found += hits;
+        }
+        return found;
+    }
+}
+
+// ---------- step 2: decode + figure out which clip is which ----------
+public static class Analyzer
+{
+    record Clip(string World, int Slot, string Hash, int Samples);
+
+    public static VoiceMap Analyze(string character, Action<string> log)
+    {
+        var vg = App.Tool("vgmstream", "vgmstream-cli.exe");
+        var map = new VoiceMap { Character = character };
+        var clips = new List<Clip>();
+        var bankDir = Path.GetDirectoryName(VoiceMap.BankPath(character, "xx0"));
+        foreach (var bank in Directory.GetFiles(bankDir, $"*_{character}.win32.scd").OrderBy(f => f))
+        {
+            var world = Path.GetFileName(bank).Split('_')[0];
+            var wdir = Path.GetDirectoryName(VoiceMap.ClipPath(character, world, 1));
+            if (Directory.Exists(wdir)) Directory.Delete(wdir, true);
+            Directory.CreateDirectory(wdir);
+            App.Run(vg, $"-i -S 0 -o \"{wdir}\\?s.wav\" \"{bank}\"", wdir, log);
+            var files = Directory.GetFiles(wdir, "*.wav");
+            map.SlotCount[world] = files.Length;
+            foreach (var f in files)
+            {
+                var pcm = Wav.Read(f);
+                clips.Add(new Clip(world, int.Parse(Path.GetFileNameWithoutExtension(f)), App.Hash(Wav.PcmBytes(pcm)), pcm.Length));
+            }
+            log($"{world}: {files.Length} clips");
+        }
+        if (clips.Count == 0) throw new Exception("No clips decoded.");
+
+        // Reference world: the one sharing the most clips with others (Twilight Town for Sora).
+        var groups = clips.GroupBy(c => c.Hash).ToDictionary(g => g.Key, g => g.ToList());
+        string refWorld = map.SlotCount.Keys
+            .OrderByDescending(w => clips.Count(c => c.World == w && groups[c.Hash].Count > 1))
+            .ThenBy(w => w.StartsWith("tt") ? 0 : 1).First();
+
+        var lines = new Dictionary<string, Line>();
+        foreach (var (hash, g) in groups)
+        {
+            var r = g.FirstOrDefault(c => c.World == refWorld) ?? g.OrderBy(c => c.World).ThenBy(c => c.Slot).First();
+            lines[hash] = new Line
+            {
+                Key = hash, Samples = g.Min(c => c.Samples), RefWorld = r.World, RefSlot = r.Slot,
+                Uses = g.Select(c => new Use { World = c.World, Slot = c.Slot }).ToList(),
+            };
+        }
+
+        // Worlds whose audio is processed (Timeless River's cartoon filter): same lengths, same order
+        // rotated. Match lone clips by length, settled by the most common slot offset in that world.
+        var shared = lines.Values.Where(l => l.Uses.Count > 1).ToList();
+        foreach (var world in map.SlotCount.Keys)
+        {
+            int n = map.SlotCount[world];
+            var lone = clips.Where(c => c.World == world && groups[c.Hash].Count == 1).ToList();
+            var present = clips.Where(c => c.World == world && groups[c.Hash].Count > 1).Select(c => c.Hash).ToHashSet();
+            var cand = lone.ToDictionary(c => c, c => shared.Where(l => l.Samples == c.Samples && !present.Contains(l.Key) && l.RefWorld == refWorld).ToList());
+            var votes = cand.Where(kv => kv.Value.Count == 1)
+                .GroupBy(kv => ((kv.Key.Slot - kv.Value[0].RefSlot) % n + n) % n)
+                .OrderByDescending(g => g.Count()).FirstOrDefault();
+            if (votes == null || votes.Count() < 3) continue;
+            int off = votes.Key;
+            int matched = 0;
+            foreach (var (c, ls) in cand)
+            {
+                var l = ls.FirstOrDefault(x => ((c.Slot - x.RefSlot) % n + n) % n == off);
+                if (l == null) continue;
+                lines.Remove(c.Hash);
+                l.Uses.Add(new Use { World = c.World, Slot = c.Slot, Variant = true });
+                matched++;
+            }
+            if (matched > 0) log($"{world}: {matched} filtered copies matched by length + order");
+        }
+
+        map.Lines = lines.Values
+            .OrderBy(l => l.RefWorld == refWorld ? 0 : 1).ThenBy(l => l.RefWorld).ThenBy(l => l.RefSlot).ToList();
+        map.Save();
+        log($"{map.Lines.Count} different lines across {map.SlotCount.Count} worlds ({clips.Count} clips).");
+        return map;
+    }
+}
+
+// ---------- names people gave the lines ----------
+public static class Labels
+{
+    static string FilePath(string character) => Path.Combine(App.Root, "labels", character + ".json");
+    public static Dictionary<string, string> Load(string character)
+    {
+        try { var f = FilePath(character); if (File.Exists(f)) return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(f)); }
+        catch { }
+        return new();
+    }
+    public static void Save(string character, Dictionary<string, string> d)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath(character)));
+        File.WriteAllText(FilePath(character), JsonSerializer.Serialize(new SortedDictionary<string, string>(d), App.Json));
+    }
+}
+
+// ---------- Timeless River's old-cartoon sound ----------
+/// Measured from Sora's 31 clean (Twilight Town) vs filtered (Timeless River) clip pairs: a short EQ (steep roll-off
+/// above ~3 kHz, small mid lift) + a soft limit on loud peaks. Taps live in tools\timeless-river-filter.json.
+public static class Timeless
+{
+    class FilterFile { public int pre { get; set; } public double[] taps { get; set; } }
+    static FilterFile f;
+    static string FilePath => Path.Combine(App.Root, "tools", "timeless-river-filter.json");
+    public static bool Available => File.Exists(FilePath);
+    public static bool IsTimelessWorld(string world) => world.StartsWith("wi");
+
+    public static short[] Apply(short[] s)
+    {
+        f ??= JsonSerializer.Deserialize<FilterFile>(File.ReadAllText(FilePath));
+        var h = f.taps; int pre = f.pre;
+        var x = new double[s.Length];
+        for (int i = 0; i < s.Length; i++) x[i] = s[i] / 32768.0;
+        var y = new short[s.Length];                         // same length, so it still fits the slot
+        for (int n = 0; n < s.Length; n++)
+        {
+            int t = n + pre;                                 // output n = full convolution at n + pre
+            double acc = 0;
+            int kMin = Math.Max(0, t - (s.Length - 1)), kMax = Math.Min(h.Length - 1, t);
+            for (int k = kMin; k <= kMax; k++) acc += h[k] * x[t - k];
+            double a = Math.Abs(acc);
+            if (a > 0.8) acc = Math.Sign(acc) * (0.8 + 0.2 * Math.Tanh((a - 0.8) / 0.2));   // soft limit
+            y[n] = (short)Math.Clamp(Math.Round(acc * 32767), -32768, 32767);
+        }
+        return y;
+    }
+
+    /// Preview file next to the processed clip.
+    public static string PreviewPath(Project p, string key) => p.ProcessedPath(key).Replace(".wav", ".timeless.wav");
+}
+
+// ---------- a mod in progress ----------
+public class Replacement
+{
+    public string Source { get; set; }       // file the user dropped (empty = silent)
+    public bool Silent { get; set; }
+    public int Samples { get; set; }         // length after conversion, before trimming
+    public bool Trimmed { get; set; }
+}
+
+public class Project
+{
+    public string Name { get; set; }
+    public string Character { get; set; } = "sora";
+    public Dictionary<string, Replacement> Replacements { get; set; } = new();
+    public bool TimelessFilter { get; set; } = true;     // give Timeless River's copies the old-cartoon sound
+
+    public static string Dir(string name) => Path.Combine(App.Root, "projects", name);
+    public string ProcessedPath(string key) => Path.Combine(Dir(Name), "processed", key + ".wav");
+
+    public static Project Load(string name)
+    {
+        var f = Path.Combine(Dir(name), "project.json");
+        return File.Exists(f) ? JsonSerializer.Deserialize<Project>(File.ReadAllText(f)) : new Project { Name = name };
+    }
+    public void Save()
+    {
+        Directory.CreateDirectory(Dir(Name));
+        File.WriteAllText(Path.Combine(Dir(Name), "project.json"), JsonSerializer.Serialize(this, App.Json));
+    }
+    public static IEnumerable<string> All() =>
+        Directory.Exists(Path.Combine(App.Root, "projects"))
+            ? Directory.GetDirectories(Path.Combine(App.Root, "projects")).Select(Path.GetFileName) : Enumerable.Empty<string>();
+
+    /// Convert any audio file to 48 kHz mono 16-bit, trimmed (with a short fade) to fit the slot.
+    public Replacement Assign(Settings s, Line line, string source, Action<string> log)
+    {
+        if (!File.Exists(s.FfmpegPath)) throw new Exception("ffmpeg.exe not found (Settings).");
+        Directory.CreateDirectory(Path.GetDirectoryName(ProcessedPath(line.Key)));
+        var tmp = ProcessedPath(line.Key) + ".full.wav";
+        if (App.Run(s.FfmpegPath, $"-y -v error -i \"{source}\" -vn -ac 1 -ar {App.Rate} -c:a pcm_s16le \"{tmp}\"", Path.GetTempPath(), log) != 0)
+            throw new Exception("ffmpeg couldn't read " + Path.GetFileName(source));
+        var pcm = TrimSilence(Wav.Read(tmp));
+        File.Delete(tmp);
+        var r = new Replacement { Source = source, Samples = pcm.Length };
+        if (pcm.Length > line.Samples)
+        {
+            Array.Resize(ref pcm, line.Samples);
+            int fade = Math.Min(App.Rate * 30 / 1000, pcm.Length);
+            for (int i = 0; i < fade; i++) pcm[pcm.Length - 1 - i] = (short)(pcm[pcm.Length - 1 - i] * i / fade);
+            r.Trimmed = true;
+        }
+        Wav.Write(ProcessedPath(line.Key), pcm);
+        Replacements[line.Key] = r;
+        Save();
+        return r;
+    }
+
+    /// Cut dead air off both ends (anything ~30 dB under the peak), keeping 10 ms before and 40 ms after the voice,
+    /// so the slot's tiny time budget goes to the actual voice.
+    public static short[] TrimSilence(short[] s)
+    {
+        if (s.Length == 0) return s;
+        int peak = 0; foreach (var v in s) peak = Math.Max(peak, Math.Abs((int)v));
+        int th = Math.Max(300, peak / 30);
+        int a = Array.FindIndex(s, v => Math.Abs((int)v) > th), b = Array.FindLastIndex(s, v => Math.Abs((int)v) > th);
+        if (a < 0) return s;
+        a = Math.Max(0, a - App.Rate / 100); b = Math.Min(s.Length - 1, b + App.Rate / 25);
+        return s[a..(b + 1)];
+    }
+
+    public void MakeSilent(Line line)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(ProcessedPath(line.Key)));
+        Wav.Write(ProcessedPath(line.Key), new short[Math.Min(line.Samples, App.Rate / 10)]);
+        Replacements[line.Key] = new Replacement { Silent = true };
+        Save();
+    }
+
+    public void Clear(Line line)
+    {
+        Replacements.Remove(line.Key);
+        try { File.Delete(ProcessedPath(line.Key)); } catch { }
+        Save();
+    }
+}
+
+// ---------- step 3: build the OpenKH mod ----------
+public static class Builder
+{
+    public static string OutDir(Project p) => Path.Combine(App.Root, "mods", p.Name);
+
+    public static int Build(Settings s, Project p, VoiceMap map, Dictionary<string, string> labels, Action<string> log)
+    {
+        var me = Path.Combine(App.Root, "tools", "MultiEncoder");
+        if (!File.Exists(Path.Combine(me, "MultiEncoder.exe"))) throw new Exception("tools\\MultiEncoder missing.");
+        var outDir = OutDir(p);
+        if (Directory.Exists(outDir)) Directory.Delete(outDir, true);
+        var battle = Path.Combine(outDir, "voice", "us", "battle");
+        Directory.CreateDirectory(battle);
+        var env = new Dictionary<string, string> { ["DOTNET_ROLL_FORWARD"] = "Major" };
+        var built = new List<string>();
+
+        foreach (var (world, count) in map.SlotCount.OrderBy(kv => kv.Key))
+        {
+            var changed = Enumerable.Range(1, count).Count(slot => map.LineAt(world, slot) is Line l && p.Replacements.ContainsKey(l.Key));
+            if (changed == 0) continue;
+
+            var work = Path.Combine(App.Root, "cache", "build", world);
+            if (Directory.Exists(work)) Directory.Delete(work, true);
+            CopyDir(me, work);
+            // MultiEncoder won't start unless tools\adpcmencode3\adpcmencode3.exe exists, even for Ogg banks (all KH2 voices).
+            // Microsoft's tool isn't ours to ship, so the release leaves it out and an empty placeholder keeps MultiEncoder happy.
+            var adpcm = Path.Combine(work, "tools", "adpcmencode3", "adpcmencode3.exe");
+            if (!File.Exists(adpcm)) { Directory.CreateDirectory(Path.GetDirectoryName(adpcm)); File.WriteAllBytes(adpcm, Array.Empty<byte>()); }
+            var bankName = $"{world}_{p.Character}.win32.scd";
+            File.Copy(VoiceMap.BankPath(p.Character, world), Path.Combine(work, bankName));
+            bool oldTimey = p.TimelessFilter && Timeless.IsTimelessWorld(world) && Timeless.Available;
+            for (int slot = 1; slot <= count; slot++)
+            {
+                var l = map.LineAt(world, slot);
+                var dst = Path.Combine(work, slot + ".wav");
+                if (l != null && p.Replacements.TryGetValue(l.Key, out var rep))
+                {
+                    if (oldTimey && !rep.Silent) Wav.Write(dst, Timeless.Apply(Wav.Read(p.ProcessedPath(l.Key))));
+                    else File.Copy(p.ProcessedPath(l.Key), dst);
+                }
+                else File.Copy(VoiceMap.ClipPath(p.Character, world, slot), dst);
+            }
+            if (oldTimey) log($"{world}: Timeless River old-cartoon filter applied to the new clips");
+            // A bank bigger than the original crashes KH2 (tested 2026-11-29: quality-10 banks ~75% bigger -> crash),
+            // so encode at Ogg quality 5 (about the game's own quality) and step down until it's no bigger than the original.
+            var result = Path.Combine(work, "output", bankName);
+            long limit = new FileInfo(VoiceMap.BankPath(p.Character, world)).Length;
+            int q = 5;
+            for (; q >= 0; q--)
+            {
+                if (File.Exists(result)) File.Delete(result);
+                App.Run(Path.Combine(work, "MultiEncoder.exe"), $"\"{bankName}\" {q}", work, log, env);
+                if (!File.Exists(result)) throw new Exception($"MultiEncoder made nothing for {world}.");
+                if (new FileInfo(result).Length <= limit) break;
+            }
+            if (q < 0) throw new Exception($"{world}: the new bank stays bigger than the original even at the lowest quality.");
+            File.Copy(result, Path.Combine(battle, bankName));
+            built.Add(bankName);
+            log($"{world}: {changed} of {count} clips swapped (Ogg quality {q}, {new FileInfo(result).Length / 1024} KB of {limit / 1024} KB)");
+            try { Directory.Delete(work, true); } catch { }
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"title: \"{Esc(p.Name)}\"");
+        sb.AppendLine($"originalAuthor: \"{Esc(s.Author)}\"");
+        var names = p.Replacements.Keys.Select(k => labels.TryGetValue(k, out var n) && n.Length > 0 ? n : k).OrderBy(x => x);
+        sb.AppendLine($"description: \"Battle voice swap for {p.Character}, made with E-Dustries Swap-E. Lines: {Esc(string.Join(", ", names))}\"");
+        sb.AppendLine("game: kh2");
+        sb.AppendLine("assets:");
+        foreach (var b in built)
+        {
+            sb.AppendLine($"- name: voice/us/battle/{b}");
+            sb.AppendLine("  method: copy");
+            sb.AppendLine("  source:");
+            sb.AppendLine($"  - name: voice/us/battle/{b}");
+        }
+        File.WriteAllText(Path.Combine(outDir, "mod.yml"), sb.ToString());
+        log($"Mod written: {outDir} ({built.Count} banks)");
+        return built.Count;
+    }
+
+    /// Copy the built mod into OpenKH's kh2 mods folder so the Mods Manager lists it.
+    public static string Install(Settings s, Project p)
+    {
+        var openkh = Path.GetDirectoryName(Path.GetDirectoryName(s.IdxImgPath)); // ...\openkh\Apps\x.exe -> ...\openkh
+        var dest = Path.Combine(openkh, "mods", "kh2", "Swap-E " + p.Name);
+        if (Directory.Exists(dest)) Directory.Delete(dest, true);
+        CopyDir(OutDir(p), dest);
+        return dest;
+    }
+
+    static string Esc(string s) => (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
+
+    public static void CopyDir(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var f in Directory.GetFiles(from)) File.Copy(f, Path.Combine(to, Path.GetFileName(f)), true);
+        foreach (var d in Directory.GetDirectories(from)) CopyDir(d, Path.Combine(to, Path.GetFileName(d)));
+    }
+}

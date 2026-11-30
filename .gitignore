@@ -1,0 +1,9 @@
+app/
+cache/
+mods/
+projects/
+src/bin/
+src/obj/
+settings.json
+selftest.log
+release/
