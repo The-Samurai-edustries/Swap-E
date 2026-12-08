@@ -20,6 +20,7 @@ public class MainForm : Form
     readonly Label hint = new() { AutoSize = true, ForeColor = Color.DimGray };
     Button timelessBtn;
     readonly CheckBox timelessBox = new() { Text = "Old-cartoon sound in Timeless River", AutoSize = true, Checked = true, Margin = new Padding(12, 8, 3, 0) };
+    readonly CheckBox loudBox = new() { Text = "Match game loudness", AutoSize = true, Checked = true, Margin = new Padding(12, 8, 3, 0) };
     readonly List<Control> busyLock = new();
     SoundPlayer player;
 
@@ -40,7 +41,12 @@ public class MainForm : Form
 
         // top bar
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(6, 6, 6, 0), WrapContents = false };
-        charBox.Items.AddRange(new object[] { "sora" }); charBox.Text = "sora";
+        // riku: one bank only (eh0, The World That Never Was), found in OpenKH's kh2idx.txt name list 2026-12-04.
+        // roxas = playable (tt0, the prologue); roxas_boss = Memory's Skyscraper, packed inside obj/B_EX390 (VoiceMap.EmbeddedBanks).
+        // roxas_boss only shows when a real adpcmencode3.exe is in tools (the public zip can't ship Microsoft's tool).
+        charBox.Items.AddRange(new object[] { "sora", "riku", "roxas" });
+        if (Builder.HasAdpcmEncoder) charBox.Items.Add("roxas_boss");
+        charBox.Text = "sora";
         foreach (var p in Project.All()) modBox.Items.Add(p);
         modBox.Text = modBox.Items.Count > 0 ? (string)modBox.Items[0] : "My Sora voice";
         top.Controls.Add(Lbl("Character:")); top.Controls.Add(charBox);
@@ -59,8 +65,15 @@ public class MainForm : Form
             if (File.Exists(Path.Combine(Builder.OutDir(project), "mod.yml"))) Log("Your built mod still has the old setting: press \"2. Build mod\" again.");
         };
         top.Controls.Add(timelessBox);
+        loudBox.CheckedChanged += (_, _) =>
+        {
+            if (project == null || project.MatchLoudness == loudBox.Checked) return;
+            project.MatchLoudness = loudBox.Checked; project.Save();
+            RematchAll(loudBox.Checked ? "Matching your lines to the game's loudness" : "Putting your lines back to their own loudness");
+        };
+        top.Controls.Add(loudBox);
         charBox.Leave += (_, _) => Reload();
-        charBox.SelectedIndexChanged += (_, _) => Reload();
+        charBox.SelectedIndexChanged += (_, _) => { PickModForCharacter(); Reload(); };
         modBox.Leave += (_, _) => Reload();
         modBox.SelectedIndexChanged += (_, _) => Reload();
 
@@ -105,6 +118,8 @@ public class MainForm : Form
         side.Controls.Add(Btn("Choose new sound...", (_, _) => ChooseFile()));
         side.Controls.Add(Btn("Make it silent", (_, _) => SilentSel()));
         side.Controls.Add(Btn("Back to original  (Del)", (_, _) => ClearSel()));
+        side.Controls.Add(Btn("Louder  (+2 dB)", (_, _) => Nudge(+2)));
+        side.Controls.Add(Btn("Quieter  (-2 dB)", (_, _) => Nudge(-2)));
         side.Controls.Add(Spacer());
         side.Controls.Add(Btn("2. Build mod", (_, _) => BuildMod()));
         side.Controls.Add(Btn("3. Send to OpenKH", (_, _) => InstallMod()));
@@ -199,8 +214,56 @@ public class MainForm : Form
             project.Character = Character;
         }
         timelessBox.Checked = project.TimelessFilter;
+        loudBox.Checked = project.MatchLoudness;
         Fill();
         if (map == null) Log($"No {Character} voices loaded yet: press \"1. Load voices from game\".");
+        else Log($"{Character}: {map.Lines.Count} lines in {map.SlotCount.Count} world bank(s) ({string.Join(" ", map.SlotCount.Keys.OrderBy(k => k))}).");
+
+        // Lines made before loudness matching existed (no raw clip yet): match them once, automatically.
+        if (map != null && project.MatchLoudness && map.Lines.Any(l => NeedsUpgrade(l)))
+            RematchAll("Matching your older lines to the game's loudness", NeedsUpgrade);
+    }
+
+    readonly HashSet<string> upgradeTried = new();
+    bool NeedsUpgrade(Line l) =>
+        project.Replacements.TryGetValue(l.Key, out var r) && !r.Silent && !File.Exists(project.RawPath(l.Key))
+        && upgradeTried.Add(project.Name + "/" + l.Key);
+
+    void RematchAll(string what, Func<Line, bool> which = null)
+    {
+        if (map == null) return;
+        var p = project; var lines = map.Lines.Where(l => p.Replacements.ContainsKey(l.Key) && (which == null || which(l))).ToList();
+        if (lines.Count == 0) return;
+        int failed = 0;
+        Busy($"{what} ({lines.Count} lines)", () => { foreach (var l in lines) if (!p.Rematch(settings, l, Log)) failed++; }, () =>
+        {
+            Fill();
+            if (failed > 0) Log($"{failed} line(s) couldn't be redone: their original sound file is gone. Drop them in again.");
+            Log("Done. The status column shows how much each line was turned up or down. Build the mod again to hear it in-game.");
+        });
+    }
+
+    void Nudge(double db)
+    {
+        if (Sel is not Line l || !project.Replacements.TryGetValue(l.Key, out var r) || r.Silent) { Log("Pick a line with a new sound first."); return; }
+        r.OffsetDb += db;
+        var p = project; bool ok = true;
+        Busy($"{(db > 0 ? "Louder" : "Quieter")} ({r.OffsetDb:+0;-0;0} dB vs the game)", () => ok = p.Rematch(settings, l, Log), () =>
+        {
+            if (ItemOf(l) is ListViewItem it) UpdateRow(it);
+            Log(ok ? "Press Enter to hear it." : "Couldn't redo it: its original sound file is gone. Drop it in again.");
+        });
+    }
+
+    /// A mod holds one character's lines. Switching character moves off a mod made for someone else:
+    /// to that character's first mod, or a new "My Riku voice".
+    void PickModForCharacter()
+    {
+        string ch = Character;
+        var saved = Project.All().Select(Project.Load).ToList();
+        if (saved.FirstOrDefault(p => p.Name == ModName) is Project cur && cur.Character == ch) return;
+        if (saved.FirstOrDefault(p => p.Name == ModName) == null && !ModName.StartsWith("My ")) return;
+        modBox.Text = saved.FirstOrDefault(p => p.Character == ch)?.Name ?? $"My {char.ToUpper(ch[0]) + ch[1..]} voice";
     }
 
     string LabelOf(Line l, int index) =>
@@ -242,7 +305,8 @@ public class MainForm : Form
         {
             it.SubItems[3].Text = Path.GetFileName(r.Source);
             var secs = r.Samples / (double)App.Rate;
-            status.Text = r.Trimmed ? $"TRIMMED: was {secs:0.00} s" : $"fits ({secs:0.00} s)";
+            status.Text = (r.Trimmed ? $"TRIMMED: was {secs:0.00} s" : $"fits ({secs:0.00} s)")
+                + (Math.Abs(r.GainDb) >= 0.1 ? $"  {r.GainDb:+0.0;-0.0} dB" : "");
             status.ForeColor = r.Trimmed ? Bad : Good;
         }
     }

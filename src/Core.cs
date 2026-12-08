@@ -175,6 +175,23 @@ public class VoiceMap
     public List<Line> Lines { get; set; } = new();
 
     public static string CacheDir(string character) => Path.Combine(App.Root, "cache", character);
+    /// Pseudo-world for banks with no world prefix (bosses like voice/us/battle/n_roxas.win32.scd). The cache keeps them
+    /// as any_<character> so the per-world code works; GameBankName gives the real name back for the mod.
+    public const string AnyWorld = "any";
+    public static string GameBankName(string character, string world) =>
+        world == AnyWorld ? $"{character}.win32.scd" : $"{world}_{character}.win32.scd";
+
+    /// Voices packed inside a character's object file as a PC "remastered" sub-file, not in voice/us/battle.
+    /// Boss Roxas (found 2026-12-04 from Shizue's RoxasOriginalVoice mod; Bard heard the swap in-game).
+    /// The global voice/us/battle/n_roxas bank does NOT play in that fight.
+    public record Embedded(string Obj, string Sub, string Package)
+    {
+        public string ModPath => $"remastered/{Obj}/{Sub}";
+    }
+    public static readonly Dictionary<string, Embedded> EmbeddedBanks = new()
+    {
+        ["roxas_boss"] = new("obj/B_EX390.a.us", "voice/battle/us/n_roxas", "kh2_fifth"),
+    };
     public static string BankPath(string character, string world) =>
         Path.Combine(CacheDir(character), "banks", "original", "voice", "us", "battle", $"{world}_{character}.win32.scd");
     public static string ClipPath(string character, string world, int slot) =>
@@ -201,11 +218,15 @@ public static class Extractor
         if (!File.Exists(s.IdxImgPath)) throw new Exception("OpenKh.Command.IdxImg.exe not set (Settings). It comes with OpenKH.");
 
         var wanted = new Dictionary<string, string>();
-        foreach (var w in Worlds) for (int n = 0; n < 10; n++)
+        VoiceMap.EmbeddedBanks.TryGetValue(character, out var emb);
+        if (emb != null) wanted[Convert.ToHexString(MD5.HashData(Encoding.ASCII.GetBytes(emb.Obj)))] = emb.Obj;
+        else foreach (var w in Worlds) for (int n = 0; n < 10; n++)
             {
                 var name = $"voice/us/battle/{w}{n}_{character}.win32.scd";
                 wanted[Convert.ToHexString(MD5.HashData(Encoding.ASCII.GetBytes(name)))] = name;
             }
+        var bare = $"voice/us/battle/{character}.win32.scd";
+        wanted[Convert.ToHexString(MD5.HashData(Encoding.ASCII.GetBytes(bare)))] = bare;
 
         var outDir = Path.Combine(VoiceMap.CacheDir(character), "banks");
         Directory.CreateDirectory(outDir);
@@ -235,6 +256,15 @@ public static class Extractor
             finally { try { Directory.Delete(tmp, true); } catch { } }
             found += hits;
         }
+        var bareOut = emb != null
+            ? Path.Combine(new[] { outDir, "remastered" }.Concat(emb.Obj.Split('/')).Concat(emb.Sub.Split('/')).ToArray())
+            : Path.Combine(outDir, "original", "voice", "us", "battle", $"{character}.win32.scd");
+        if (File.Exists(bareOut))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(VoiceMap.BankPath(character, VoiceMap.AnyWorld)));
+            File.Move(bareOut, VoiceMap.BankPath(character, VoiceMap.AnyWorld), true);
+        }
+        else if (emb != null) throw new Exception($"{emb.Obj} has no {emb.Sub} inside.");
         return found;
     }
 }
@@ -371,6 +401,59 @@ public static class Timeless
     public static string PreviewPath(Project p, string key) => p.ProcessedPath(key).Replace(".wav", ".timeless.wav");
 }
 
+// ---------- loudness matching (Bard's home recordings were ~5 dB quieter than the game's lines, 2026-12-07) ----------
+/// The game's battle lines are squashed hot (peaks at 0 dBFS, ~-10..-15 dB RMS). We match a new clip's gated RMS to the
+/// original line's, then limit peaks to -1 dBFS with a smooth gain envelope so the boost doesn't clip.
+public static class Loudness
+{
+    const double Ceiling = 0.891;                    // -1 dBFS
+    public static double Db(double lin) => 20 * Math.Log10(Math.Max(lin, 1e-9));
+
+    /// RMS over 10 ms blocks, keeping blocks within 30 dB of the loudest one (ignores silence and quiet tails). dBFS.
+    public static double GatedRmsDb(short[] s) => GatedRmsDb(s.Select(v => v / 32768.0).ToArray());
+    static double GatedRmsDb(double[] y)
+    {
+        const int blk = App.Rate / 100;
+        var e = new List<double>();
+        for (int i = 0; i + blk <= y.Length; i += blk)
+        { double a = 0; for (int k = i; k < i + blk; k++) a += y[k] * y[k]; e.Add(a / blk); }
+        if (e.Count == 0) { double a = 0; foreach (var v in y) a += v * v; return Db(Math.Sqrt(a / Math.Max(1, y.Length))); }
+        double top = e.Max();
+        var keep = e.Where(v => v > top / 1000).ToList();
+        return Db(Math.Sqrt(keep.Average()));
+    }
+
+    /// Gain x so its loudness = reference's + offsetDb, peaks limited. Returns the result and the gain actually applied.
+    public static short[] Match(short[] x, short[] reference, double offsetDb, out double gainDb)
+    {
+        var y = x.Select(v => v / 32768.0).ToArray();
+        double start = GatedRmsDb(y), target = GatedRmsDb(reference) + offsetDb;
+        for (int pass = 0; pass < 4; pass++)         // limiting eats a little loudness, so top up a few times
+        {
+            double g = target - GatedRmsDb(y);
+            if (Math.Abs(g) < 0.2) break;
+            double m = Math.Pow(10, Math.Min(g, 24) / 20);
+            for (int i = 0; i < y.Length; i++) y[i] *= m;
+            Limit(y);
+        }
+        gainDb = GatedRmsDb(y) - start;
+        return y.Select(v => (short)Math.Clamp(Math.Round(v * 32767), -32768, 32767)).ToArray();
+    }
+
+    /// Peak limiter: needed gain per sample, smoothed with a ~60 ms release (forward) and ~1.5 ms attack (backward,
+    /// i.e. it starts turning down just before a peak), then a hard clamp as a safety net.
+    static void Limit(double[] y)
+    {
+        int n = y.Length; if (n == 0) return;
+        var g = new double[n];
+        for (int i = 0; i < n; i++) g[i] = Math.Abs(y[i]) > Ceiling ? Ceiling / Math.Abs(y[i]) : 1;
+        double rel = 1.0 / (0.060 * App.Rate), att = 1.0 / (0.0015 * App.Rate);
+        for (int i = 1; i < n; i++) g[i] = Math.Min(g[i], g[i - 1] + rel * (1 - g[i - 1]));
+        for (int i = n - 2; i >= 0; i--) g[i] = Math.Min(g[i], g[i + 1] + att * (1 - g[i + 1]));
+        for (int i = 0; i < n; i++) y[i] = Math.Clamp(y[i] * g[i], -Ceiling, Ceiling);
+    }
+}
+
 // ---------- a mod in progress ----------
 public class Replacement
 {
@@ -378,6 +461,8 @@ public class Replacement
     public bool Silent { get; set; }
     public int Samples { get; set; }         // length after conversion, before trimming
     public bool Trimmed { get; set; }
+    public double OffsetDb { get; set; }     // the user's nudge on top of matching (Louder/Quieter buttons)
+    public double GainDb { get; set; }       // gain loudness matching applied last time (for the status column)
 }
 
 public class Project
@@ -386,9 +471,12 @@ public class Project
     public string Character { get; set; } = "sora";
     public Dictionary<string, Replacement> Replacements { get; set; } = new();
     public bool TimelessFilter { get; set; } = true;     // give Timeless River's copies the old-cartoon sound
+    public bool MatchLoudness { get; set; } = true;      // bring new lines to the original line's loudness
 
     public static string Dir(string name) => Path.Combine(App.Root, "projects", name);
     public string ProcessedPath(string key) => Path.Combine(Dir(Name), "processed", key + ".wav");
+    /// The converted + trimmed clip before loudness matching, so matching can be redone without the source file.
+    public string RawPath(string key) => Path.Combine(Dir(Name), "processed", key + ".raw.wav");
 
     public static Project Load(string name)
     {
@@ -405,7 +493,7 @@ public class Project
             ? Directory.GetDirectories(Path.Combine(App.Root, "projects")).Select(Path.GetFileName) : Enumerable.Empty<string>();
 
     /// Convert any audio file to 48 kHz mono 16-bit, trimmed (with a short fade) to fit the slot.
-    public Replacement Assign(Settings s, Line line, string source, Action<string> log)
+    public Replacement Assign(Settings s, Line line, string source, Action<string> log, double offsetDb = 0)
     {
         if (!File.Exists(s.FfmpegPath)) throw new Exception("ffmpeg.exe not found (Settings).");
         Directory.CreateDirectory(Path.GetDirectoryName(ProcessedPath(line.Key)));
@@ -414,7 +502,7 @@ public class Project
             throw new Exception("ffmpeg couldn't read " + Path.GetFileName(source));
         var pcm = TrimSilence(Wav.Read(tmp));
         File.Delete(tmp);
-        var r = new Replacement { Source = source, Samples = pcm.Length };
+        var r = new Replacement { Source = source, Samples = pcm.Length, OffsetDb = offsetDb };
         if (pcm.Length > line.Samples)
         {
             Array.Resize(ref pcm, line.Samples);
@@ -422,10 +510,45 @@ public class Project
             for (int i = 0; i < fade; i++) pcm[pcm.Length - 1 - i] = (short)(pcm[pcm.Length - 1 - i] * i / fade);
             r.Trimmed = true;
         }
-        Wav.Write(ProcessedPath(line.Key), pcm);
+        Wav.Write(RawPath(line.Key), pcm);
         Replacements[line.Key] = r;
+        Finish(line, r);
         Save();
         return r;
+    }
+
+    /// raw clip -> loudness-matched (or just nudged) processed clip.
+    void Finish(Line line, Replacement r)
+    {
+        var raw = Wav.Read(RawPath(line.Key));
+        var orig = VoiceMap.ClipPath(Character, line.RefWorld, line.RefSlot);
+        if (MatchLoudness && File.Exists(orig))
+        {
+            Wav.Write(ProcessedPath(line.Key), Loudness.Match(raw, Wav.Read(orig), r.OffsetDb, out var g));
+            r.GainDb = g;
+        }
+        else
+        {
+            double m = Math.Pow(10, r.OffsetDb / 20);
+            Wav.Write(ProcessedPath(line.Key), raw.Select(v => (short)Math.Clamp(Math.Round(v * m), -32768, 32767)).ToArray());
+            r.GainDb = r.OffsetDb;
+        }
+    }
+
+    /// Redo loudness for one line (after the checkbox or a Louder/Quieter nudge). Lines made before matching existed have
+    /// no raw clip: they're converted again from their source file if it's still there. False = couldn't.
+    public bool Rematch(Settings s, Line line, Action<string> log)
+    {
+        if (!Replacements.TryGetValue(line.Key, out var r) || r.Silent) return true;
+        if (!File.Exists(RawPath(line.Key)))
+        {
+            if (string.IsNullOrEmpty(r.Source) || !File.Exists(r.Source)) return false;
+            Assign(s, line, r.Source, log, r.OffsetDb);
+            return true;
+        }
+        Finish(line, r);
+        Save();
+        return true;
     }
 
     /// Cut dead air off both ends (anything ~30 dB under the peak), keeping 10 ms before and 40 ms after the voice,
@@ -446,13 +569,14 @@ public class Project
         Directory.CreateDirectory(Path.GetDirectoryName(ProcessedPath(line.Key)));
         Wav.Write(ProcessedPath(line.Key), new short[Math.Min(line.Samples, App.Rate / 10)]);
         Replacements[line.Key] = new Replacement { Silent = true };
+        try { File.Delete(RawPath(line.Key)); } catch { }
         Save();
     }
 
     public void Clear(Line line)
     {
         Replacements.Remove(line.Key);
-        try { File.Delete(ProcessedPath(line.Key)); } catch { }
+        try { File.Delete(ProcessedPath(line.Key)); File.Delete(RawPath(line.Key)); } catch { }
         Save();
     }
 }
@@ -460,12 +584,25 @@ public class Project
 // ---------- step 3: build the OpenKH mod ----------
 public static class Builder
 {
+    /// A real adpcmencode3.exe (not the empty placeholder) is there: only then can embedded ADPCM banks (boss Roxas) be built.
+    /// The public release leaves Microsoft's tool out, so roxas_boss is hidden there (Bard, 2026-12-07).
+    public static bool HasAdpcmEncoder
+    {
+        get
+        {
+            var f = new FileInfo(Path.Combine(App.Root, "tools", "MultiEncoder", "tools", "adpcmencode3", "adpcmencode3.exe"));
+            return f.Exists && f.Length > 0;
+        }
+    }
+
     public static string OutDir(Project p) => Path.Combine(App.Root, "mods", p.Name);
 
     public static int Build(Settings s, Project p, VoiceMap map, Dictionary<string, string> labels, Action<string> log)
     {
         var me = Path.Combine(App.Root, "tools", "MultiEncoder");
         if (!File.Exists(Path.Combine(me, "MultiEncoder.exe"))) throw new Exception("tools\\MultiEncoder missing.");
+        if (VoiceMap.EmbeddedBanks.ContainsKey(p.Character) && !HasAdpcmEncoder)
+            throw new Exception($"{p.Character} is stored as Microsoft ADPCM and needs Microsoft's adpcmencode3.exe in tools\\MultiEncoder\\tools\\adpcmencode3\\ (not included in the public download).");
         var outDir = OutDir(p);
         if (Directory.Exists(outDir)) Directory.Delete(outDir, true);
         var battle = Path.Combine(outDir, "voice", "us", "battle");
@@ -485,7 +622,7 @@ public static class Builder
             // Microsoft's tool isn't ours to ship, so the release leaves it out and an empty placeholder keeps MultiEncoder happy.
             var adpcm = Path.Combine(work, "tools", "adpcmencode3", "adpcmencode3.exe");
             if (!File.Exists(adpcm)) { Directory.CreateDirectory(Path.GetDirectoryName(adpcm)); File.WriteAllBytes(adpcm, Array.Empty<byte>()); }
-            var bankName = $"{world}_{p.Character}.win32.scd";
+            var bankName = VoiceMap.GameBankName(p.Character, world);
             File.Copy(VoiceMap.BankPath(p.Character, world), Path.Combine(work, bankName));
             bool oldTimey = p.TimelessFilter && Timeless.IsTimelessWorld(world) && Timeless.Available;
             for (int slot = 1; slot <= count; slot++)
@@ -513,8 +650,11 @@ public static class Builder
                 if (new FileInfo(result).Length <= limit) break;
             }
             if (q < 0) throw new Exception($"{world}: the new bank stays bigger than the original even at the lowest quality.");
-            File.Copy(result, Path.Combine(battle, bankName));
-            built.Add(bankName);
+            var modPath = VoiceMap.EmbeddedBanks.TryGetValue(p.Character, out var emb) ? emb.ModPath : $"voice/us/battle/{bankName}";
+            var dest = Path.Combine(new[] { outDir }.Concat(modPath.Split('/')).ToArray());
+            Directory.CreateDirectory(Path.GetDirectoryName(dest));
+            File.Copy(result, dest);
+            built.Add(modPath);
             log($"{world}: {changed} of {count} clips swapped (Ogg quality {q}, {new FileInfo(result).Length / 1024} KB of {limit / 1024} KB)");
             try { Directory.Delete(work, true); } catch { }
         }
@@ -528,10 +668,15 @@ public static class Builder
         sb.AppendLine("assets:");
         foreach (var b in built)
         {
-            sb.AppendLine($"- name: voice/us/battle/{b}");
+            sb.AppendLine($"- name: {b}");
             sb.AppendLine("  method: copy");
+            if (VoiceMap.EmbeddedBanks.TryGetValue(p.Character, out var e))
+            {   // same layout as the community RoxasOriginalVoice mod, which works with Panacea
+                sb.AppendLine("  platform: pc");
+                sb.AppendLine($"  package: {e.Package}");
+            }
             sb.AppendLine("  source:");
-            sb.AppendLine($"  - name: voice/us/battle/{b}");
+            sb.AppendLine($"  - name: {b}");
         }
         File.WriteAllText(Path.Combine(outDir, "mod.yml"), sb.ToString());
         log($"Mod written: {outDir} ({built.Count} banks)");

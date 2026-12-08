@@ -41,7 +41,11 @@ and gives you an official download link for anything that's missing. It installs
   **Play new, old-timey** previews it.
 - Each world has 0-2 extra lines of its own (like the partner call: "Aladdin!", "Beast!"...). Swap-E lists all 42 and
   shows how many worlds use each one.
-- Only Sora's voice has been tested. The Character box accepts other names (e.g. `donald`), but that's untested.
+- **Match game loudness** (top bar, on by default) brings each new line to the same loudness as the line it replaces,
+  so quiet home recordings don't vanish in battle. **Louder** / **Quieter** nudge one line by 2 dB.
+- **Characters:** `sora` (15 worlds, 42 lines), `riku` (The World That Never Was, 20 lines, named) and `roxas`
+  (playable Roxas in the prologue, 35 lines; press F2 to name them). The box accepts other names (e.g. `donald`), but
+  those are untested.
 
 ## Building from source
 .NET 10 SDK, Windows: `dotnet publish src -c Release -o app`. The zip layout is `app\` (the build), `assets\`,
