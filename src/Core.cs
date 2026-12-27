@@ -409,10 +409,25 @@ public static class Loudness
     const double Ceiling = 0.891;                    // -1 dBFS
     public static double Db(double lin) => 20 * Math.Log10(Math.Max(lin, 1e-9));
 
-    /// RMS over 10 ms blocks, keeping blocks within 30 dB of the loudest one (ignores silence and quiet tails). dBFS.
+    /// How loud it SOUNDS: K-weighted (ITU-R BS.1770, 48 kHz: low rumble counts for less, the speech range for more), then RMS over
+    /// 10 ms blocks, keeping blocks within 30 dB of the loudest one (ignores silence and quiet tails). dBFS.
+    /// Plain RMS (up to 1.1.0) left deeper voices about 1 dB too quiet: they carry more low energy that the ear hardly hears.
     public static double GatedRmsDb(short[] s) => GatedRmsDb(s.Select(v => v / 32768.0).ToArray());
-    static double GatedRmsDb(double[] y)
+    static double[] KWeight(double[] x)
     {
+        var y = Biquad(x, 1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585);   // head shelf
+        return Biquad(y, 1, -2, 1, -1.99004745483398, 0.99007225036621);                                                  // low cut
+    }
+    static double[] Biquad(double[] x, double b0, double b1, double b2, double a1, double a2)
+    {
+        var y = new double[x.Length]; double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        for (int i = 0; i < x.Length; i++)
+        { double v = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x[i]; y2 = y1; y1 = v; y[i] = v; }
+        return y;
+    }
+    static double GatedRmsDb(double[] raw)
+    {
+        var y = KWeight(raw);
         const int blk = App.Rate / 100;
         var e = new List<double>();
         for (int i = 0; i + blk <= y.Length; i += blk)
@@ -428,7 +443,7 @@ public static class Loudness
     {
         var y = x.Select(v => v / 32768.0).ToArray();
         double start = GatedRmsDb(y), target = GatedRmsDb(reference) + offsetDb;
-        for (int pass = 0; pass < 4; pass++)         // limiting eats a little loudness, so top up a few times
+        for (int pass = 0; pass < 8; pass++)         // limiting eats a little loudness, so top up a few times
         {
             double g = target - GatedRmsDb(y);
             if (Math.Abs(g) < 0.2) break;

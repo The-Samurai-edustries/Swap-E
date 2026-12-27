@@ -35,7 +35,7 @@ public class MainForm : Form
     {
         Text = "E-Dustries Swap-E: KH2 battle voice swapper";
         Font = new Font("Segoe UI", 9.5f);
-        ClientSize = new Size(1040, 660);
+        ClientSize = new Size(1230, 660);
         MinimumSize = new Size(820, 480);
         StartPosition = FormStartPosition.CenterScreen;
 
@@ -81,8 +81,8 @@ public class MainForm : Form
         list.Columns.Add("Line (F2 to rename)", 250);
         list.Columns.Add("Max length", 85);
         list.Columns.Add("Worlds", 70);
-        list.Columns.Add("Replacement", 250);
-        list.Columns.Add("Status", 170);
+        list.Columns.Add("Replacement", 290);
+        list.Columns.Add("Status", 230);
         list.AfterLabelEdit += OnRename;
         list.DoubleClick += (_, _) => PlayOriginal();
         list.KeyDown += (_, e) =>
@@ -108,7 +108,7 @@ public class MainForm : Form
         };
 
         // side buttons
-        var side = new FlowLayoutPanel { Dock = DockStyle.Right, Width = 170, FlowDirection = FlowDirection.TopDown, Padding = new Padding(6), WrapContents = false };
+        var side = new FlowLayoutPanel { Dock = DockStyle.Right, Width = 190, FlowDirection = FlowDirection.TopDown, Padding = new Padding(6, 2, 6, 0), WrapContents = false, AutoScroll = true };
         side.Controls.Add(Btn("▶  Play original  (Space)", (_, _) => PlayOriginal()));
         side.Controls.Add(Btn("▶  Play new  (Enter)", (_, _) => PlayNew()));
         timelessBtn = Btn("▶  Play new, old-timey", (_, _) => PlayTimeless());
@@ -145,7 +145,7 @@ public class MainForm : Form
             };
             Controls.Add(banner);
             ClientSize = new Size(ClientSize.Width, 680);    // fits a 1280x720 screen with the title bar
-            bottom.Height = 115;
+            bottom.Height = 112;
         }
 
         // notice bar sits right under the button bar; version + report link along the bottom edge
@@ -170,12 +170,12 @@ public class MainForm : Form
 
     // ---------- helpers ----------
     static Label Lbl(string t) => new() { Text = t, AutoSize = true, Margin = new Padding(3, 7, 3, 0) };
-    Button Btn(string t, EventHandler h, int w = 155)
+    Button Btn(string t, EventHandler h, int w = 168)
     {
-        var b = new Button { Text = t, Width = w, Height = 28, TextAlign = ContentAlignment.MiddleLeft };
+        var b = new Button { Text = t, Width = w, Height = 27, Margin = new Padding(3, 1, 3, 1), TextAlign = ContentAlignment.MiddleLeft };
         b.Click += h; busyLock.Add(b); return b;
     }
-    static Control Spacer() => new Label { Height = 4, Width = 10 };
+    static Control Spacer() => new Label { Height = 2, Width = 10, Margin = new Padding(0) };
     string Character => string.IsNullOrWhiteSpace(charBox.Text) ? "sora" : charBox.Text.Trim().ToLowerInvariant();
     string ModName
     {

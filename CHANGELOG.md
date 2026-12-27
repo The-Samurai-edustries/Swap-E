@@ -1,5 +1,11 @@
 # Swap-E changelog
 
+## v1.1.1 - loudness by ear, window fix
+- **Match game loudness** now goes by how loud a line sounds, not by its raw level. Deeper voices came out up to 2 dB too quiet before.
+  Lines you already have keep their loudness until you untick and tick **Match game loudness** once.
+- The window is wider, so the **Match game loudness** switch and the **Open mod folder** button are no longer cut off.
+- The status column shows the whole text.
+
 ## v1.1.0 - Riku, Roxas and loudness matching
 - **Riku** is in the Character list: his 20 battle lines in The World That Never Was, all named.
 - **Roxas** (playable, the prologue in Twilight Town): 35 battle lines.

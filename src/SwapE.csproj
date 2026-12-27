@@ -9,7 +9,7 @@
     <AssemblyName>Swap-E</AssemblyName>
     <RootNamespace>SwapE</RootNamespace>
     <Product>E-Dustries Swap-E</Product>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
     <ApplicationIcon>..\assets\swap-e.ico</ApplicationIcon>
