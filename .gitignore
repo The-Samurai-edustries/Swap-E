@@ -2,6 +2,7 @@ app/
 cache/
 mods/
 projects/
+projects-cutscenes/
 src/bin/
 src/obj/
 settings.json

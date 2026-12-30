@@ -20,23 +20,26 @@ public class MainForm : Form
     readonly Label hint = new() { AutoSize = true, ForeColor = Color.DimGray };
     Button timelessBtn;
     readonly CheckBox timelessBox = new() { Text = "Old-cartoon sound in Timeless River", AutoSize = true, Checked = true, Margin = new Padding(12, 8, 3, 0) };
-    readonly CheckBox loudBox = new() { Text = "Match game loudness", AutoSize = true, Checked = true, Margin = new Padding(12, 8, 3, 0) };
+    readonly CheckBox loudBox = new() { Text = "Match game loudness", AutoSize = true, Margin = new Padding(12, 8, 3, 0) };
     readonly List<Control> busyLock = new();
     SoundPlayer player;
+    readonly HeaderBar header = new(Path.Combine(App.Root, "assets", "header-logo.png"));
+    readonly Panel battle = new() { Dock = DockStyle.Fill };
+    readonly CutPane cutPane;
 
     // Ship-E pieces: "Report a problem" link + the ask-once update notice
     const string Repo = "The-Samurai-edustries/Swap-E";
     readonly Panel notice = new() { Dock = DockStyle.Top, Height = 38, BackColor = Color.FromArgb(255, 244, 214), Visible = false, Padding = new Padding(8, 4, 8, 2) };
-    readonly LinkLabel reportLink = new() { Text = "Report a problem", AutoSize = true, Margin = new Padding(3, 3, 6, 0) };
+    readonly Button reportLink;
 
     static readonly Color Bad =Color.FromArgb(200, 40, 30), Good = Color.FromArgb(20, 120, 50), Mute = Color.FromArgb(110, 110, 140);
 
     public MainForm()
     {
-        Text = "E-Dustries Swap-E: KH2 battle voice swapper";
+        Text = "E-Dustries Swap-E " + EDustries.Ship.AppVersion() + ": KH2 voice swapper";
         Font = new Font("Segoe UI", 9.5f);
         ClientSize = new Size(1230, 660);
-        MinimumSize = new Size(820, 480);
+        MinimumSize = new Size(1000, 600);
         StartPosition = FormStartPosition.CenterScreen;
 
         // top bar
@@ -52,7 +55,6 @@ public class MainForm : Form
         top.Controls.Add(Lbl("Character:")); top.Controls.Add(charBox);
         top.Controls.Add(Lbl("   Mod name:")); top.Controls.Add(modBox);
         top.Controls.Add(Btn("1. Load voices from game", (_, _) => LoadFromGame(), 190));
-        top.Controls.Add(Btn("Settings...", (_, _) => ShowSettings(), 90));
         timelessBox.CheckedChanged += (_, _) =>
         {
             timelessBtn.Enabled = timelessBox.Checked;
@@ -131,41 +133,78 @@ public class MainForm : Form
         hint.Text = "Drag any sound file (wav, mp3, ogg, flac, even a video) onto a line. Too-long sounds get trimmed with a fade. Lines you don't touch keep the original voice.";
         bottom.Controls.Add(logBox); bottom.Controls.Add(hint);
 
-        Controls.Add(list); Controls.Add(side); Controls.Add(bottom); Controls.Add(top);
-
-        // E-Dustries branding (art made with E-ditor: specs swap-e-banner / swap-e-icon / mochi-headset)
+        // Two tabs: battle voices (everything above) and cutscenes (CutPane.cs, its own mods).
+        battle.Controls.Add(list); battle.Controls.Add(side); battle.Controls.Add(bottom); battle.Controls.Add(top);
+        cutPane = new CutPane(settings, Log);
+        Controls.Add(battle); Controls.Add(cutPane); Controls.Add(header);
+        header.AddTab("Battle voices", battle, "Search these lines"); header.AddTab("Cutscenes", cutPane, "Search all cutscenes: a line, a character or a scene");
+        header.Searched += (page, text) => { if (page == cutPane) cutPane.SetSearch(text); else { find = Search.Words(text); Fill(); } };
+        header.SearchEntered += page => { if (page == cutPane) cutPane.OpenFirst(); else if (list.Items.Count > 0) { list.Items[0].Selected = true; list.Focus(); } };
+        KeyPreview = true;
+        KeyDown += (_, e) => { if (e.Control && e.KeyCode == Keys.F) { header.FocusSearch(); e.SuppressKeyPress = true; } };
+        reportLink = header.AddTool("Report a problem", 130); reportLink.Click += (_, _) => ReportProblem();
+        var set = header.AddTool("Settings...", 90); set.Click += (_, _) => ShowSettings(); busyLock.Add(set);
         try { Icon = new Icon(Path.Combine(App.Root, "assets", "swap-e.ico")); } catch { }
-        var bannerPath = Path.Combine(App.Root, "assets", "banner.png");
-        if (File.Exists(bannerPath))
-        {
-            var banner = new PictureBox
-            {
-                Dock = DockStyle.Top, Height = 130, SizeMode = PictureBoxSizeMode.Normal,
-                Image = Image.FromFile(bannerPath), BackColor = Color.FromArgb(201, 201, 201),
-            };
-            Controls.Add(banner);
-            ClientSize = new Size(ClientSize.Width, 680);    // fits a 1280x720 screen with the title bar
-            bottom.Height = 112;
-        }
 
-        // notice bar sits right under the button bar; version + report link along the bottom edge
-        Controls.Add(notice);
-        Controls.SetChildIndex(notice, Controls.GetChildIndex(top));
-        var foot = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 22, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 0, 4, 0) };
-        reportLink.LinkClicked += (_, _) => ReportProblem();
-        foot.Controls.Add(reportLink);
-        foot.Controls.Add(new Label { Text = "Swap-E " + EDustries.Ship.AppVersion() + "   ·", AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(3, 3, 3, 0) });
-        Controls.Add(foot);
-        bottom.Height -= 22;
+        // notice bar sits right under the button bar
+        battle.Controls.Add(notice);
+        battle.Controls.SetChildIndex(notice, battle.Controls.GetChildIndex(top));
+        bottom.Height = 112;
+        Theme.Apply(battle); Theme.Apply(cutPane);
+        Theme.Stretch(list, 3, 200);
+        notice.BackColor = Color.FromArgb(255, 244, 214);
+        header.Select(battle);
 
         Shown += (_, _) =>
         {
             UpdateCheckOnStart();
             settings.AutoDetect(); settings.Save();
+            if (ShotPath != null) { Shoot(); return; }
             Log("Game: " + (Settings.IsGame(settings.GamePath) ? settings.GamePath : "NOT FOUND (Settings...)"));
             if (!File.Exists(settings.IdxImgPath)) Log("OpenKH extractor not set yet: Settings... > pick OpenKh.Command.IdxImg.exe in your OpenKH Apps folder.");
             Reload();
         };
+    }
+
+    /// Headless check: Swap-E.exe --shot <png> [scene line]   draws the window (off screen) to a picture and quits.
+    public string ShotPath, ShotScene, ShotLine, ShotSearch;
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr parent, Point p, uint flags);
+    async void Shoot()
+    {
+        Reload();
+        if (ShotScene == "loading")     // "loading battle|cutscenes": runs the real load and takes a picture every half second
+        {
+            header.Select(ShotLine == "battle" ? battle : cutPane);
+            var clock = System.Diagnostics.Stopwatch.StartNew(); long gap = 0, last = 0;
+            using var beat = new System.Windows.Forms.Timer { Interval = 15 };      // longest time the window didn't answer
+            beat.Tick += (_, _) => { gap = Math.Max(gap, clock.ElapsedMilliseconds - last); last = clock.ElapsedMilliseconds; }; beat.Start();
+            if (ShotLine == "battle") LoadFromGame(); else cutPane.LoadFromGame();
+            int n = 0; var notes = new System.Text.StringBuilder(); Control pane = ShotLine == "battle" ? battle : cutPane;
+            do
+            {
+                await Task.Delay(500);
+                using var f = new Bitmap(Width, Height); DrawToBitmap(f, new Rectangle(0, 0, Width, Height));
+                // DrawToBitmap paints overlapping controls in the wrong order, so the card is drawn on again, but only where Windows says it's on top
+                if (pane.Controls.OfType<LoadCard>().FirstOrDefault() is LoadCard c)
+                {
+                    var mid = new Point(c.Left + c.Width / 2, c.Top + c.Height / 2);
+                    bool top = c.Visible && ChildWindowFromPointEx(pane.Handle, mid, 1) == c.Handle;
+                    notes.AppendLine($"{clock.ElapsedMilliseconds} ms: card visible {c.Visible}, on top {top}, {c}");
+                    if (top)
+                    {
+                        using var cb = new Bitmap(c.Width, c.Height); c.DrawToBitmap(cb, new Rectangle(Point.Empty, c.Size));
+                        var at = c.PointToScreen(Point.Empty); using var g = Graphics.FromImage(f); g.DrawImage(cb, at.X - Left, at.Y - Top, c.Width, c.Height);
+                    }
+                }
+                f.Save(Path.ChangeExtension(ShotPath, $".{n++}.png"));
+            } while (n < 80 && (ShotLine == "battle" ? !busyLock[0].Enabled : cutPane.Working));
+            File.WriteAllText(Path.ChangeExtension(ShotPath, ".txt"), $"{clock.ElapsedMilliseconds} ms, {n} pictures, window silent at most {gap} ms\n" + notes);
+            Close(); return;
+        }
+        if (ShotScene != null) { if (ShotScene != "battle") header.Select(cutPane); if (ShotSearch != null) { header.SetSearch(ShotSearch); await Task.Delay(600); if (ShotScene != "battle") cutPane.OpenFirst(); } else cutPane.Demo(ShotScene, ShotLine); }
+        await Task.Delay(ShotScene != null ? 5000 : 800);     // a new scene is fetched from the game first
+        using var b = new Bitmap(Width, Height); DrawToBitmap(b, new Rectangle(0, 0, Width, Height)); b.Save(ShotPath);
+        Close();
     }
 
     // ---------- helpers ----------
@@ -190,18 +229,21 @@ public class MainForm : Form
     void Log(string s)
     {
         if (InvokeRequired) { BeginInvoke(() => Log(s)); return; }
-        logBox.AppendText($"{DateTime.Now:HH:mm:ss}  {s}\r\n");
+        logBox.AppendText($"{DateTime.Now:h:mm:ss tt}  {s}\r\n");
     }
 
+    LoadCard card;
     async void Busy(string what, Action work, Action after = null)
     {
         foreach (var c in busyLock) c.Enabled = false;
-        UseWaitCursor = true;
         Log(what + "...");
-        try { await Task.Run(work); after?.Invoke(); }
-        catch (Exception ex) { Log("PROBLEM: " + ex.Message); MessageBox.Show(this, ex.Message, "Swap-E", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-        finally { foreach (var c in busyLock) c.Enabled = true; timelessBtn.Enabled = timelessBox.Checked; UseWaitCursor = false; }
+        card ??= new LoadCard(battle); card.Start(what, Work.Begin());
+        try { await Task.Run(work); card.Stop(); after?.Invoke(); }
+        catch (Exception ex) { card.Stop(); Log("PROBLEM: " + ex.Message); MessageBox.Show(this, ex.Message, "Swap-E", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        finally { foreach (var c in busyLock) c.Enabled = true; timelessBtn.Enabled = timelessBox.Checked; }
     }
+
+    string[] find = Array.Empty<string>();
 
     // ---------- data ----------
     void Reload()
@@ -235,7 +277,7 @@ public class MainForm : Form
         var p = project; var lines = map.Lines.Where(l => p.Replacements.ContainsKey(l.Key) && (which == null || which(l))).ToList();
         if (lines.Count == 0) return;
         int failed = 0;
-        Busy($"{what} ({lines.Count} lines)", () => { foreach (var l in lines) if (!p.Rematch(settings, l, Log)) failed++; }, () =>
+        Busy($"{what} ({lines.Count} lines)", () => { int at = 0; foreach (var l in lines) { Work.Tick(at++, lines.Count); if (!p.Rematch(settings, l, Log)) failed++; } }, () =>
         {
             Fill();
             if (failed > 0) Log($"{failed} line(s) couldn't be redone: their original sound file is gone. Drop them in again.");
@@ -248,7 +290,7 @@ public class MainForm : Form
         if (Sel is not Line l || !project.Replacements.TryGetValue(l.Key, out var r) || r.Silent) { Log("Pick a line with a new sound first."); return; }
         r.OffsetDb += db;
         var p = project; bool ok = true;
-        Busy($"{(db > 0 ? "Louder" : "Quieter")} ({r.OffsetDb:+0;-0;0} dB vs the game)", () => ok = p.Rematch(settings, l, Log), () =>
+        Busy($"{(db > 0 ? "Louder" : "Quieter")} ({r.OffsetDb:+0;-0;0} dB{(project.MatchLoudness ? " vs the game" : "")})", () => ok = p.Rematch(settings, l, Log), () =>
         {
             if (ItemOf(l) is ListViewItem it) UpdateRow(it);
             Log(ok ? "Press Enter to hear it." : "Couldn't redo it: its original sound file is gone. Drop it in again.");
@@ -281,6 +323,7 @@ public class MainForm : Form
             foreach (var l in map.Lines)
             {
                 i++;
+                if (!Search.Hit(find, LabelOf(l, i), project.Replacements.TryGetValue(l.Key, out var rep) ? Path.GetFileName(rep.Source ?? "") : "")) continue;
                 var worlds = l.Uses.Select(u => u.World).Distinct().Count();
                 var it = new ListViewItem(LabelOf(l, i)) { Tag = l, UseItemStyleForSubItems = false };
                 it.SubItems.Add($"{l.Seconds:0.00} s");
@@ -319,9 +362,10 @@ public class MainForm : Form
         var ch = Character;
         Busy($"Pulling {ch}'s battle voices out of the game", () =>
         {
-            int n = Extractor.Extract(settings, ch, Log);
+            int n;
+            using (Work.Part(0, 0.5, "Opening the game files (read-only)")) n = Extractor.Extract(settings, ch, Log);
             if (n == 0) throw new Exception($"No voice/us/battle/*_{ch}.win32.scd files found in the game.");
-            Analyzer.Analyze(ch, Log);
+            using (Work.Part(0.5, 1, "Sorting out which voice line is which")) Analyzer.Analyze(ch, Log);
         }, () => { project = null; Reload(); });
     }
 
@@ -388,7 +432,7 @@ public class MainForm : Form
         if (map == null) { Log("Load the voices from the game first."); return; }
         if (project.Replacements.Count == 0) { Log("Nothing swapped yet: drag a sound onto a line first."); return; }
         var p = project; var m = map; var lb = labels;
-        Busy($"Building \"{p.Name}\"", () => Builder.Build(settings, p, m, lb, Log),
+        Busy($"Building \"{p.Name}\"", () => { using (Work.Part(0, 1, "Putting your voices into each world")) Builder.Build(settings, p, m, lb, Log); },
             () => Log("Done. Press \"3. Put in OpenKH\", then enable it in OpenKH Mods Manager and Build + Run."));
     }
 
@@ -439,9 +483,9 @@ public class MainForm : Form
         notice.Controls.Clear();
         var row = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
         row.Controls.Add(new Label { Text = text, AutoSize = true, Margin = new Padding(3, 7, 10, 0) });
-        var y = new Button { Text = yes, AutoSize = true, Height = 27 };
+        var y = new Button { Text = yes, AutoSize = true, Height = 27, BackColor = Color.White };
         y.Click += (_, _) => { notice.Visible = false; onYes(); };
-        var n = new Button { Text = no, AutoSize = true, Height = 27 };
+        var n = new Button { Text = no, AutoSize = true, Height = 27, BackColor = Color.White };
         n.Click += (_, _) => { notice.Visible = false; onNo?.Invoke(); };
         row.Controls.Add(y); row.Controls.Add(n);
         notice.Controls.Add(row);
@@ -468,7 +512,7 @@ public class MainForm : Form
     void ShowSettings()
     {
         using var f = new SettingsForm(settings);
-        if (f.ShowDialog(this) == DialogResult.OK) { settings.Save(); Log("Settings saved."); }
+        if (f.ShowDialog(this) == DialogResult.OK) Log(settings.Save(force: true) ? "Settings saved." : "Couldn't save the settings: the file is busy. They work until you close Swap-E; close any other Swap-E and save again.");
     }
 }
 
@@ -505,5 +549,6 @@ public class SettingsForm : Form
         t.Controls.Add(new Label()); t.Controls.Add(new Label()); t.Controls.Add(ok);
         AcceptButton = ok;
         Controls.Add(t);
+        Theme.Apply(t); Theme.Flat(ok, Theme.Slate, Color.White, Theme.Deep);
     }
 }

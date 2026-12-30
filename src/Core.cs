@@ -17,13 +17,41 @@ public class Settings
     public bool? CheckUpdates { get; set; }
 
     static string FilePath => Path.Combine(App.Root, "settings.json");
+    string saved;          // what's in the file, so an unchanged Save doesn't touch it
+    bool unread;           // the file was there but stayed busy: never write blanks over it
+
+    // Two Swap-Es opened at once used to trip over this file (crash window, 2026-12-29): wait a moment for the other one, then carry on.
+    static bool Retry(Action a)
+    {
+        for (int i = 0; ; i++)
+            try { a(); return true; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { if (i == 9) return false; Thread.Sleep(50); }
+    }
     public static Settings Load()
     {
-        try { if (File.Exists(FilePath)) return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new(); }
-        catch { }
-        return new Settings();
+        string text = null; Settings s = null;
+        bool ok = Retry(() =>
+        {
+            if (!File.Exists(FilePath)) return;
+            using var r = new StreamReader(new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+            text = r.ReadToEnd();
+        });
+        try { if (text != null) s = JsonSerializer.Deserialize<Settings>(text); } catch (JsonException) { }
+        s ??= new Settings();
+        s.saved = text; s.unread = !ok;
+        return s;
     }
-    public void Save() => File.WriteAllText(FilePath, JsonSerializer.Serialize(this, App.Json));
+    /// False = the file stayed busy and nothing was saved. Written next to it and swapped in, so nobody ever reads half a file.
+    public bool Save(bool force = false)
+    {
+        var text = JsonSerializer.Serialize(this, App.Json);
+        if (text == saved) return true;
+        if (unread && !force) return false;
+        var tmp = FilePath + "." + Environment.ProcessId + ".tmp";
+        bool ok = Retry(() => { File.WriteAllText(tmp, text); File.Move(tmp, FilePath, true); });
+        if (ok) { saved = text; unread = false; } else try { File.Delete(tmp); } catch { }
+        return ok;
+    }
 
     /// Fill in anything empty by looking in the usual places.
     public void AutoDetect()
@@ -182,7 +210,7 @@ public class VoiceMap
         world == AnyWorld ? $"{character}.win32.scd" : $"{world}_{character}.win32.scd";
 
     /// Voices packed inside a character's object file as a PC "remastered" sub-file, not in voice/us/battle.
-    /// Boss Roxas (found 2026-12-04 from Shizue's RoxasOriginalVoice mod; Bard heard the swap in-game).
+    /// Boss Roxas (found 2026-12-04 from the RoxasOriginalVoice mod; Samurai heard the swap in-game).
     /// The global voice/us/battle/n_roxas bank does NOT play in that fight.
     public record Embedded(string Obj, string Sub, string Package)
     {
@@ -231,8 +259,10 @@ public static class Extractor
         var outDir = Path.Combine(VoiceMap.CacheDir(character), "banks");
         Directory.CreateDirectory(outDir);
         int found = 0;
-        foreach (var hed in Directory.GetFiles(Path.Combine(s.GamePath, "Image"), "kh2_*.hed", SearchOption.AllDirectories).OrderBy(f => f))
+        var heds = Directory.GetFiles(Path.Combine(s.GamePath, "Image"), "kh2_*.hed", SearchOption.AllDirectories).OrderBy(f => f).ToArray(); int at = 0;
+        foreach (var hed in heds)
         {
+            Work.Tick(at++, heds.Length);
             var data = File.ReadAllBytes(hed);
             using var keep = new MemoryStream();
             int hits = 0;
@@ -280,8 +310,10 @@ public static class Analyzer
         var map = new VoiceMap { Character = character };
         var clips = new List<Clip>();
         var bankDir = Path.GetDirectoryName(VoiceMap.BankPath(character, "xx0"));
-        foreach (var bank in Directory.GetFiles(bankDir, $"*_{character}.win32.scd").OrderBy(f => f))
+        var banks = Directory.GetFiles(bankDir, $"*_{character}.win32.scd").OrderBy(f => f).ToArray(); int at = 0;
+        foreach (var bank in banks)
         {
+            Work.Tick(at++, banks.Length);
             var world = Path.GetFileName(bank).Split('_')[0];
             var wdir = Path.GetDirectoryName(VoiceMap.ClipPath(character, world, 1));
             if (Directory.Exists(wdir)) Directory.Delete(wdir, true);
@@ -401,7 +433,7 @@ public static class Timeless
     public static string PreviewPath(Project p, string key) => p.ProcessedPath(key).Replace(".wav", ".timeless.wav");
 }
 
-// ---------- loudness matching (Bard's home recordings were ~5 dB quieter than the game's lines, 2026-12-07) ----------
+// ---------- loudness matching (Samurai's home recordings were ~5 dB quieter than the game's lines, 2026-12-07) ----------
 /// The game's battle lines are squashed hot (peaks at 0 dBFS, ~-10..-15 dB RMS). We match a new clip's gated RMS to the
 /// original line's, then limit peaks to -1 dBFS with a smooth gain envelope so the boost doesn't clip.
 public static class Loudness
@@ -486,7 +518,7 @@ public class Project
     public string Character { get; set; } = "sora";
     public Dictionary<string, Replacement> Replacements { get; set; } = new();
     public bool TimelessFilter { get; set; } = true;     // give Timeless River's copies the old-cartoon sound
-    public bool MatchLoudness { get; set; } = true;      // bring new lines to the original line's loudness
+    public bool MatchLoudness { get; set; } = true;      // bring new lines to the original line's loudness. New mods start with it off (Load); true here = mods saved before this switch existed
 
     public static string Dir(string name) => Path.Combine(App.Root, "projects", name);
     public string ProcessedPath(string key) => Path.Combine(Dir(Name), "processed", key + ".wav");
@@ -496,7 +528,7 @@ public class Project
     public static Project Load(string name)
     {
         var f = Path.Combine(Dir(name), "project.json");
-        return File.Exists(f) ? JsonSerializer.Deserialize<Project>(File.ReadAllText(f)) : new Project { Name = name };
+        return File.Exists(f) ? JsonSerializer.Deserialize<Project>(File.ReadAllText(f)) : new Project { Name = name, MatchLoudness = false };
     }
     public void Save()
     {
@@ -600,7 +632,7 @@ public class Project
 public static class Builder
 {
     /// A real adpcmencode3.exe (not the empty placeholder) is there: only then can embedded ADPCM banks (boss Roxas) be built.
-    /// The public release leaves Microsoft's tool out, so roxas_boss is hidden there (Bard, 2026-12-07).
+    /// The public release leaves Microsoft's tool out, so roxas_boss is hidden there (Samurai, 2026-12-07).
     public static bool HasAdpcmEncoder
     {
         get
@@ -625,8 +657,10 @@ public static class Builder
         var env = new Dictionary<string, string> { ["DOTNET_ROLL_FORWARD"] = "Major" };
         var built = new List<string>();
 
+        int at = 0;
         foreach (var (world, count) in map.SlotCount.OrderBy(kv => kv.Key))
         {
+            Work.Tick(at++, map.SlotCount.Count);
             var changed = Enumerable.Range(1, count).Count(slot => map.LineAt(world, slot) is Line l && p.Replacements.ContainsKey(l.Key));
             if (changed == 0) continue;
 
