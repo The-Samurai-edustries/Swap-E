@@ -8,19 +8,25 @@ Put your own voice in **Kingdom Hearts II Final Mix (PC, HD 1.5+2.5 ReMIX, Steam
 
 Made by E-Dustries for a friend, who also named all 42 of Sora's battle lines by ear.
 
-**[Download the latest release](../../releases/latest)** (a `Swap-E-x.y.z` zip, not "Source code"). Two flavours:
-- `Swap-E-x.y.z.zip` comes with **Install-E-r**, a checker for everything Swap-E needs.
-- `Swap-E-x.y.z-no-checker.zip` is just Swap-E. Check the list below yourself.
+**[Download the latest release](../../releases/latest)** (not "Source code"). Two flavours:
+- **`Swap-E-x.y.z-no-checker.zip` is the main download:** just Swap-E. Get the things in the list below yourself.
+- `Swap-E-x.y.z.zip` is for when you're not sure how to get those things. It's the same Swap-E plus **Install-E-r**, a checker
+  that shows what's missing on your PC and links you to it.
 
 ## What you need
-Unzip Swap-E anywhere (not inside the game folder). With the regular zip, run **`Install-E-r.exe`**: Mochi checks your PC
-and gives you an official download link for anything that's missing. It installs nothing itself. Or open `Read me first.html`.
+Unzip Swap-E anywhere (not inside the game folder), and get these:
 
 - **Kingdom Hearts HD 1.5+2.5 ReMIX** on PC (Steam or Epic).
 - **.NET 10 Desktop Runtime** (Swap-E) and **.NET 8 Desktop Runtime** (OpenKH), from Microsoft.
 - **OpenKH** with its **Mods Manager**, with Panacea installed in the game folder by the Mods Manager's setup wizard.
   Without Panacea, KH2 loads no mods. https://openkh.dev/
 - **FFmpeg** (`ffmpeg.exe`, to read your sound files): https://www.gyan.dev/ffmpeg/builds/
+  Copy `ffmpeg.exe` from its `bin` folder into Swap-E's `tools` folder.
+
+Then run `app\Swap-E.exe`, open **Settings...** and pick `OpenKh.Command.IdxImg.exe` (in your OpenKH folder, under `Apps`). You only do this once.
+
+**Not sure how to get these?** Download the regular zip instead and run **`Install-E-r.exe`**: Mochi checks your PC
+and gives you an official download link for anything that's missing. It installs nothing itself. It tells Swap-E where OpenKH is, too.
 
 ## Cutscene voices
 1. Run `app\Swap-E.exe`. If it can't find something, open **Settings...** and point it at the game folder,
